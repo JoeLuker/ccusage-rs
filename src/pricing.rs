@@ -1,8 +1,9 @@
 //! Anthropic first-party API list prices, US dollars per million tokens.
 //!
 //! One row per exact model id, every rate written out: cache multipliers
-//! are NOT uniform (cache reads are 0.05x input on Opus 5.5 and 0.025x on
-//! Fable 5.1 / Mythos 5.1), so deriving rates from input price is wrong.
+//! are NOT uniform (cache reads are 0.025x input on Fable and Mythos 5.1 and
+//! 5.2, 0.05x on Opus and Sonnet 5.5 and 5.6, and 0.1x on the others), so
+//! deriving rates from input price is wrong.
 //! A model id that is not in the table is unpriced, never matched to an
 //! older sibling: a point release can change price (Opus 5.5 is $4/$20,
 //! Opus 5 is $5/$25). Callers must surface unpriced usage.
@@ -10,13 +11,20 @@
 //! Dated ids (`claude-haiku-4-5-20251001`) price as their undated id.
 //! Fast-mode rows are the documented fast input/output prices with the
 //! standard cache multipliers applied on top, per the pricing page.
+//!
+//! Read on 2026-12-24. Two prices were no longer on the page at that reading
+//! and are kept as read on 2026-10-01, for records of past calls: Opus 4.8
+//! fast mode and Claude 3.5 Haiku.
+//!
+//! Not modelled: the Batch API discount (50%) and the US-only inference
+//! multiplier (1.1x).
 
 use crate::usage::{Billed, Speed, Tokens};
 use serde::Serialize;
 
 /// Where every row below was read from, and when.
 pub const SOURCE: &str = "https://platform.claude.com/docs/en/about-claude/pricing";
-pub const VERIFIED: &str = "2026-10-01";
+pub const VERIFIED: &str = "2026-12-24";
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Price {
@@ -38,10 +46,15 @@ struct Row {
 }
 
 const ROWS: &[Row] = &[
+    Row { id: "claude-fable-5-2", standard: p(8.0, 10.0, 16.0, 0.2, 40.0), fast: Some(p(16.0, 20.0, 32.0, 0.4, 80.0)) },
+    Row { id: "claude-mythos-5-2", standard: p(8.0, 10.0, 16.0, 0.2, 40.0), fast: Some(p(16.0, 20.0, 32.0, 0.4, 80.0)) },
     Row { id: "claude-fable-5-1", standard: p(10.0, 12.5, 20.0, 0.25, 50.0), fast: None },
     Row { id: "claude-mythos-5-1", standard: p(10.0, 12.5, 20.0, 0.25, 50.0), fast: None },
     Row { id: "claude-fable-5", standard: p(10.0, 12.5, 20.0, 1.0, 50.0), fast: None },
     Row { id: "claude-mythos-5", standard: p(10.0, 12.5, 20.0, 1.0, 50.0), fast: None },
+    // Opus 5.6 fast mode is published for Claude on Google Cloud, not for the
+    // Claude API.
+    Row { id: "claude-opus-5-6", standard: p(4.0, 5.0, 8.0, 0.2, 20.0), fast: Some(p(8.0, 10.0, 16.0, 0.4, 40.0)) },
     Row { id: "claude-opus-5-5", standard: p(4.0, 5.0, 8.0, 0.2, 20.0), fast: Some(p(8.0, 10.0, 16.0, 0.4, 40.0)) },
     Row { id: "claude-opus-5", standard: p(5.0, 6.25, 10.0, 0.5, 25.0), fast: Some(p(10.0, 12.5, 20.0, 1.0, 50.0)) },
     Row { id: "claude-opus-4-8", standard: p(5.0, 6.25, 10.0, 0.5, 25.0), fast: Some(p(10.0, 12.5, 20.0, 1.0, 50.0)) },
@@ -50,7 +63,8 @@ const ROWS: &[Row] = &[
     Row { id: "claude-opus-4-5", standard: p(5.0, 6.25, 10.0, 0.5, 25.0), fast: None },
     Row { id: "claude-opus-4-1", standard: p(15.0, 18.75, 30.0, 1.5, 75.0), fast: None },
     Row { id: "claude-opus-4", standard: p(15.0, 18.75, 30.0, 1.5, 75.0), fast: None },
-    Row { id: "claude-sonnet-5-5", standard: p(2.0, 2.5, 4.0, 0.2, 10.0), fast: None },
+    Row { id: "claude-sonnet-5-6", standard: p(2.0, 2.5, 4.0, 0.1, 10.0), fast: None },
+    Row { id: "claude-sonnet-5-5", standard: p(2.0, 2.5, 4.0, 0.1, 10.0), fast: None },
     Row { id: "claude-sonnet-5", standard: p(2.0, 2.5, 4.0, 0.2, 10.0), fast: None },
     Row { id: "claude-sonnet-4-6", standard: p(3.0, 3.75, 6.0, 0.3, 15.0), fast: None },
     Row { id: "claude-sonnet-4-5", standard: p(3.0, 3.75, 6.0, 0.3, 15.0), fast: None },
@@ -158,9 +172,46 @@ mod tests {
         assert_eq!(price("claude-opus-5", &Speed::Standard).unwrap().input, 5.0);
         assert_eq!(price("claude-fable-5-1", &Speed::Standard).unwrap().read, 0.25);
         assert_eq!(price("claude-fable-5", &Speed::Standard).unwrap().read, 1.0);
-        assert!(price("claude-opus-5-6", &Speed::Standard).is_none());
+        assert!(price("claude-opus-5-7", &Speed::Standard).is_none());
         assert!(price("claude-opus-50", &Speed::Standard).is_none());
         assert!(price("<synthetic>", &Speed::Standard).is_none());
+    }
+
+    #[test]
+    fn every_published_model_id_prices() {
+        // The API ids on the models overview page at the reading above.
+        for id in [
+            "claude-fable-5-2", "claude-mythos-5-2", "claude-fable-5-1", "claude-mythos-5-1",
+            "claude-fable-5", "claude-mythos-5", "claude-opus-5-6", "claude-opus-5-5",
+            "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
+            "claude-opus-4-5", "claude-opus-4-1", "claude-opus-4", "claude-sonnet-5-6",
+            "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6", "claude-sonnet-4-5",
+            "claude-sonnet-4", "claude-haiku-5-5", "claude-haiku-4-5",
+        ] {
+            assert!(price(id, &Speed::Standard).is_some(), "{id} unpriced");
+        }
+    }
+
+    /// Cache reads have no common ratio to the input price, so each row's read
+    /// price is checked against the published dollar figure.
+    #[test]
+    fn cache_reads_are_the_published_price_of_each_model() {
+        let published = [
+            ("claude-fable-5-2", 0.20), ("claude-mythos-5-2", 0.20),
+            ("claude-fable-5-1", 0.25), ("claude-mythos-5-1", 0.25),
+            ("claude-fable-5", 1.0), ("claude-mythos-5", 1.0),
+            ("claude-opus-5-6", 0.20), ("claude-opus-5-5", 0.20),
+            ("claude-opus-5", 0.50), ("claude-opus-4-8", 0.50), ("claude-opus-4-7", 0.50),
+            ("claude-opus-4-6", 0.50), ("claude-opus-4-5", 0.50),
+            ("claude-opus-4-1", 1.50), ("claude-opus-4", 1.50),
+            ("claude-sonnet-5-6", 0.10), ("claude-sonnet-5-5", 0.10), ("claude-sonnet-5", 0.20),
+            ("claude-sonnet-4-6", 0.30), ("claude-sonnet-4-5", 0.30), ("claude-sonnet-4", 0.30),
+            ("claude-haiku-5-5", 0.01), ("claude-haiku-4-5", 0.10), ("claude-3-5-haiku", 0.08),
+        ];
+        assert_eq!(published.len(), ROWS.len(), "a row has no published read price here");
+        for (id, read) in published {
+            assert_eq!(price(id, &Speed::Standard).unwrap().read, read, "{id}");
+        }
     }
 
     #[test]
@@ -169,14 +220,10 @@ mod tests {
             let s = row.standard;
             assert!((s.write_5m - s.input * 1.25).abs() < 1e-9, "{} 5m write", row.id);
             assert!((s.write_1h - s.input * 2.0).abs() < 1e-9, "{} 1h write", row.id);
-            let read_mult = match row.id {
-                "claude-fable-5-1" | "claude-mythos-5-1" => 0.025,
-                "claude-opus-5-5" => 0.05,
-                _ => 0.1,
-            };
-            assert!((s.read - s.input * read_mult).abs() < 1e-9, "{} read", row.id);
             if let Some(f) = row.fast {
                 assert!((f.input / s.input - f.output / s.output).abs() < 1e-9, "{} fast", row.id);
+                assert!((f.write_5m - f.input * 1.25).abs() < 1e-9, "{} fast 5m write", row.id);
+                assert!((f.write_1h - f.input * 2.0).abs() < 1e-9, "{} fast 1h write", row.id);
                 assert!((f.read / f.input - s.read / s.input).abs() < 1e-9, "{} fast read", row.id);
             }
         }
