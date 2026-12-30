@@ -7,7 +7,7 @@ use ccusage_rs::{parse, pricing};
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
 use clap::{Parser, Subcommand};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Parser)]
 #[command(name = "ccusage-rs", version, about = "Claude Code usage & cost reports from local transcripts")]
@@ -56,6 +56,7 @@ struct Agg {
     cache_read: u64,
     cost: f64,
     unknown_model_tokens: u64,
+    unpriced_models: BTreeSet<String>,
     models: BTreeMap<String, Box<Agg>>,
     last_ts: Option<DateTime<Utc>>,
 }
@@ -71,6 +72,7 @@ impl Agg {
             Some(c) => self.cost += c,
             None => {
                 self.unknown_model_tokens += t.total();
+                self.unpriced_models.insert(r.model.clone());
             }
         }
         if self.last_ts.is_none_or(|t| r.ts > t) {
@@ -172,6 +174,7 @@ fn print_json(groups: &BTreeMap<String, Agg>) {
                         "cache_creation_tokens": ma.cache_write,
                         "cache_read_tokens": ma.cache_read,
                         "cost_usd": (ma.cost * 100.0).round() / 100.0,
+                        "unpriced_tokens": ma.unknown_model_tokens,
                     })
                 }).collect::<Vec<_>>(),
             })
@@ -240,7 +243,6 @@ fn print_table(groups: &BTreeMap<String, Agg>, breakdown: bool, kind: KeyKind) {
     println!("{}", "-".repeat(width));
 
     let mut total = Agg::default();
-    let mut unpriced = 0u64;
     for (key, a) in &rows {
         let mut key = (*key).clone();
         if key.len() > key_w {
@@ -276,7 +278,8 @@ fn print_table(groups: &BTreeMap<String, Agg>, breakdown: bool, kind: KeyKind) {
         total.cache_write += a.cache_write;
         total.cache_read += a.cache_read;
         total.cost += a.cost;
-        unpriced += a.unknown_model_tokens;
+        total.unknown_model_tokens += a.unknown_model_tokens;
+        total.unpriced_models.extend(a.unpriced_models.iter().cloned());
     }
     println!("{}", "-".repeat(width));
     println!(
@@ -289,12 +292,24 @@ fn print_table(groups: &BTreeMap<String, Agg>, breakdown: bool, kind: KeyKind) {
         commas(total.total_tokens()),
         format!("${:.2}", total.cost),
     );
-    if unpriced > 0 {
-        eprintln!(
-            "note: {} tokens from models missing in the price table were counted but not priced",
-            commas(unpriced)
-        );
+    if let Some(note) = unpriced_note(&total) {
+        eprintln!("{note}");
     }
+}
+
+/// Names what the cost column leaves out, so a missing price is never read as
+/// usage that cost nothing.
+fn unpriced_note(total: &Agg) -> Option<String> {
+    if total.unpriced_models.is_empty() {
+        return None;
+    }
+    let models: Vec<&str> = total.unpriced_models.iter().map(String::as_str).collect();
+    Some(format!(
+        "note: {} tokens were counted but not priced, so the cost above leaves them out; \
+         no price for: {}",
+        commas(total.unknown_model_tokens),
+        models.join(", ")
+    ))
 }
 
 #[cfg(test)]
@@ -307,6 +322,28 @@ mod tests {
         assert_eq!(commas(999), "999");
         assert_eq!(commas(1000), "1,000");
         assert_eq!(commas(120962900), "120,962,900");
+    }
+
+    #[test]
+    fn a_model_without_a_row_is_named_and_not_priced_at_zero() {
+        use ccusage_rs::usage::{Billed, Speed, Tokens};
+        let tokens = Tokens { input: 1_000, output: 500, write_5m: 0, write_1h: 0, read: 0 };
+        let record = parse::Record {
+            ts: Utc::now(),
+            model: "claude-unlisted-1".into(),
+            project: "p".into(),
+            session: "s".into(),
+            billed: Billed { tokens, speed: Speed::Standard },
+            cost_usd: None,
+        };
+        let cost = pricing::cost(&record.model, &record.billed).map(|d| d.total());
+        assert_eq!(cost, None, "no cost, which is not a cost of 0");
+        let mut total = Agg::default();
+        total.add(&record, cost, true);
+        assert_eq!(total.unknown_model_tokens, 1_500);
+        assert_eq!(total.models["unlisted-1"].unknown_model_tokens, 1_500);
+        let note = unpriced_note(&total).unwrap();
+        assert!(note.contains("claude-unlisted-1") && note.contains("1,500"), "{note}");
     }
 
     #[test]
